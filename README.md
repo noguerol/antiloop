@@ -12,7 +12,7 @@
 
 ## Features
 
-- **Seven detection strategies** — text repetition (trigram Jaccard + Levenshtein), tool-call sequences (name + near-identical arguments + same outcome — result-aware, so retries that make progress don't false-positive), thinking blocks, structural opening-phrase patterns, **degenerate repetition** (a single message/call stuck repeating one word hundreds of times — the `lorem ×5145` meltdown — caught at `message_end` with no repeated peer needed, and degenerate bash commands blocked before they execute), **block repetition** (ONE message replaying whole sentences/phrases — the narration loop: `Let me start by checking the environment…` ×5 — plus, since v1.9.0, short/terse sentence replays like `Enough. Writing. Go. Now.` and the model's thinking — same `message_end` timing and strong turn weight), and **no-progress outcome runs** (the NFS `test A…QQQ` class: dozens of near-identical re-runs of the same experiment, every one ending in the *same failing outcome* — args mutate so tool-loop can't see it; the repeated failure signature can)
+- **Seven detection strategies** — text repetition (trigram Jaccard + Levenshtein), tool-call sequences (name + near-identical arguments + same outcome — result-aware, so retries that make progress don't false-positive), thinking blocks, structural opening-phrase patterns, **degenerate repetition** (a single message/call stuck repeating one word hundreds of times — the `lorem ×5145` meltdown — caught at `message_end` with no repeated peer needed, and degenerate bash commands blocked before they execute), **block repetition** (ONE message replaying whole sentences/phrases — the narration loop: `Let me start by checking the environment…` ×5 — plus, since v1.9.0, short/terse sentence replays like `Enough. Writing. Go. Now.` and the model's thinking — same `message_end` timing and strong turn weight; a replay found only in the thinking is checked at `turn_end` as a weak thinking detection and never hard-stops), and **no-progress outcome runs** (the NFS `test A…QQQ` class: dozens of near-identical re-runs of the same experiment, every one ending in the *same failing outcome* — args mutate so tool-loop can't see it; the repeated failure signature can)
 - **Stays alive in long sessions** — tracked messages carry a monotonic sequence number, so trimming the sliding window can never make the dedupe guard skip later messages (a bug that silently blinded antiloop after ~15 tracked messages)
 - **Task-stream recognition (batch work)** — when another extension (e.g. `punched` appending lines to pi.md, or `plan` adding tasks) makes the model call the *same* tool many times with *different* content, antiloop recognizes it as N distinct tasks of one type and stays silent — no warning, no force break. A genuine loop (the *same* call repeated verbatim) is still caught
 - **Snapshot/read-only tool exemption** — a coordinator closing N agents that already finished calls `trimegisto_harvest` once per agent and gets the *same* settled board every time; identical reads of a status snapshot are an idempotent serial close, not a loop, so `snapshotTools` (configurable) is exempt from tool-loop and no-progress detection — real `bash` loops next to it are still caught
@@ -224,11 +224,11 @@ Each detected pair becomes a `LoopDetection { type, similarity, messageIndices, 
 | 0 (no loop) | — | Silent — passes the message through |
 | 1 (warning) | `consecutiveDetections >= warningThreshold` | Notifies the user (`⚠️`) — no message is injected into the conversation, so the model's generation is never interrupted by the warning itself |
 | 2 (force break) | `consecutiveDetections >= forceBreakThreshold` | Steers a real break message into the running agent (`pi.sendUserMessage`, delivered right before its next LLM call) telling it to stop repeating and change approach |
-| 3 (abort) | `consecutiveDetections >= abortThreshold` | (Disabled by default) Stops the run outright via `ctx.abort()` |
+| 3 (abort) | `consecutiveDetections >= abortThreshold` | (Disabled by default) Stops the run outright via `ctx.abort()`. Needs a detection in the visible text or the tool calls: thinking-only repetition is held at force break |
 
 The level never de-escalates during an active loop; user input decays the consecutive counter naturally so a fresh prompt can break the cycle.
 
-**Degenerate and block turns are handled earlier than the ladder:** they are detected at `message_end` (the same moment the text/tool-call payload is complete, *before* pi preflights and executes its tools). A single such turn already adds `degenerateTurnWeight` (2) consecutive points → warning on first sight; the second consecutive one → force break steer; after the steer, further degenerate/blocked output counts against `ignoredSteerLimit` → hard stop. Repetitive `bash` calls are additionally refused by the `tool_call` gate (`blockDegenerateBash`) — the command never runs, and the block reason is fed back to the model as the tool error so it can still change approach.
+**Degenerate and block turns are handled earlier than the ladder:** they are detected at `message_end` (the same moment the text/tool-call payload is complete, *before* pi preflights and executes its tools). A single such turn already adds `degenerateTurnWeight` (2) consecutive points → warning on first sight; the second consecutive one → force break steer; after the steer, further degenerate/blocked output counts against `ignoredSteerLimit` → hard stop. Repetition found **only in the thinking** is the exception — see [Thinking-only repetition never hard-stops](#thinking-only-repetition-never-hard-stops). Repetitive `bash` calls are additionally refused by the `tool_call` gate (`blockDegenerateBash`) — the command never runs, and the block reason is fed back to the model as the tool error so it can still change approach.
 
 ### Similarity scoring
 
@@ -410,7 +410,8 @@ Because the signal is conclusive it is handled like the degenerate one:
 caught at `message_end` (before the message's tools execute), weighted
 `degenerateTurnWeight` (2) so the first occurrence warns, and a replayed
 `bash` command is refused by the same `blockDegenerateBash` gate. After a
-force-break steer, another replayed block escalates to the hard stop.
+force-break steer, another replayed block in the visible text escalates to the
+hard stop (a block found only in the thinking does not; see below).
 
 Tunables: `detectBlockRepeats`, `blockRepeatShare` (lower = earlier),
 `blockMinRepeats`, `blockNgram`, `blockMinTokens`.
@@ -443,6 +444,34 @@ case: caught at `message_end` (before the message's tools execute), weighted
 `bash` command is refused by the same `blockDegenerateBash` gate. No new
 tunables: the sentence path reuses `blockMinRepeats` and inherits
 `detectBlockRepeats` as its switch.
+
+### Thinking-only repetition never hard-stops
+
+A reasoning model deep in a long context can fill its thinking with a replayed
+filler — `OK. (Tool call.) Let me run. Doing it.` ×50 — and still end the
+message with a correct, new tool call, turn after turn. The block and
+degenerate scans rightly flag that thinking, but the hard stop is the wrong
+answer to it: at `message_end` the only thing `ctx.abort()` can still cancel is
+the message's own tool call, which is not repeating. The run stalls on calls
+that were fine.
+
+So a degenerate or block hit found **only in the thinking** (`inThinking`)
+counts like a `thinking` detection:
+
+- it is evaluated at `turn_end` with the other detectors, not at
+  `message_end`, so the same turn's tool, text and outcome checks still run;
+- it adds 1 point, not `degenerateTurnWeight`, and thinking-only turns stop
+  one point short of `abortThreshold` (but not below `forceBreakThreshold`);
+- it still warns and sends the force-break steer once per episode;
+- after the steer it is not counted against `ignoredSteerLimit` (it is not a
+  verbatim repeat of the output);
+- at the abort level it is held at force break.
+
+The scans check the visible text and the tool arguments before the thinking,
+so a thinking hit never masks one there. A hit in the visible text or a tool
+call's arguments, a tool or outcome loop, and any other detection outside the
+thinking keep the full ladder, hard stop included — also when they arrive
+after a run of thinking-only turns.
 
 ### No-progress outcome runs: mutated re-runs, same wall
 

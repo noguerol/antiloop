@@ -157,6 +157,14 @@ export interface LoopDetection {
 	messageIndices: number[];
 	description: string;
 	timestamp: number;
+	/**
+	 * True when an intra-message detection (degenerate / block) was found only
+	 * in the assistant's thinking. Such a detection counts like a `thinking`
+	 * one: weight 1, not a verbatim repeat, and never a hard stop on its own —
+	 * the message's visible output and tool calls still vary, so stopping the
+	 * run would only cancel tool calls that are not looping.
+	 */
+	inThinking?: boolean;
 }
 
 export interface TrackedToolCall {

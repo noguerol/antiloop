@@ -173,14 +173,16 @@ export function scanMessageDegenerate(
 		const d = findDegenerateRepetition(content, config);
 		if (d) return { ...d, where: "message text" };
 	}
-	if (thinking && thinking.length) {
-		const d = findDegenerateRepetition(thinking, config);
-		if (d) return { ...d, where: "thinking" };
-	}
 	for (const tc of toolCalls ?? []) {
 		if (!tc.args) continue;
 		const d = findDegenerateRepetition(tc.args, config);
 		if (d) return { ...d, where: tc.name === "bash" ? "bash command" : `args(${tc.name})` };
+	}
+	// Thinking last: a hit in the visible output or the tool arguments must not
+	// be masked by a thinking-only one (which never hard-stops).
+	if (thinking && thinking.length) {
+		const d = findDegenerateRepetition(thinking, config);
+		if (d) return { ...d, where: "thinking" };
 	}
 	return undefined;
 }
@@ -343,14 +345,15 @@ export function scanMessageBlock(
 		const b = findRepetitiveBlock(content, config, { sentences: true });
 		if (b) return { ...b, where: "message text" };
 	}
-	if (thinking && thinking.length) {
-		const b = findRepetitiveBlock(thinking, config, { sentences: true });
-		if (b) return { ...b, where: "thinking" };
-	}
 	for (const tc of toolCalls ?? []) {
 		if (!tc.args) continue;
 		const b = findRepetitiveBlock(tc.args, config);
 		if (b) return { ...b, where: tc.name === "bash" ? "bash command" : `args(${tc.name})` };
+	}
+	// Thinking last (see scanMessageDegenerate).
+	if (thinking && thinking.length) {
+		const b = findRepetitiveBlock(thinking, config, { sentences: true });
+		if (b) return { ...b, where: "thinking" };
 	}
 	return undefined;
 }
@@ -369,7 +372,9 @@ export function blockRepeatDescription(hit: BlockRepeatHit): string {
  * add degenerateTurnWeight (default 2) points so the FIRST one already reaches
  * the warning level and escalation is fast on repeat. */
 export function detectionTurnWeight(detections: LoopDetection[], config: AntiloopConfig): number {
-	const strong = detections.some((d) => d.type === "degenerate" || d.type === "block" || d.type === "outcome");
+	const strong = detections.some(
+		(d) => (d.type === "degenerate" || d.type === "block" || d.type === "outcome") && !d.inThinking,
+	);
 	return strong ? Math.max(1, config.degenerateTurnWeight) : 1;
 }
 
@@ -606,6 +611,7 @@ export function detectLoops(state: AntiloopState, config: AntiloopConfig): LoopD
 				messageIndices: [msgs.length - 1],
 				description: degenerateDescription(hit),
 				timestamp: now,
+				inThinking: hit.where === "thinking",
 			});
 		}
 	}
@@ -617,11 +623,13 @@ export function detectLoops(state: AntiloopState, config: AntiloopConfig): LoopD
 			out.push({
 				type: "block",
 				// 0.99 => isVerbatimRepeat(): after a force break, a replayed block
-				// is the model ignoring the break and escalates to the hard stop.
+				// in the visible text or tool arguments is the model ignoring the
+				// break and escalates to the hard stop (not one in the thinking alone).
 				similarity: 0.99,
 				messageIndices: [msgs.length - 1],
 				description: blockRepeatDescription(hit),
 				timestamp: now,
+				inThinking: hit.where === "thinking",
 			});
 		}
 	}
@@ -817,7 +825,21 @@ export function nextLevel(consecutiveDetections: number, config: AntiloopConfig)
  * not be hard-stopped. Used post-force-break: only verbatim repeats and proven
  * no-progress repeats show the model ignored the break instruction. */
 export function isVerbatimRepeat(detections: LoopDetection[]): boolean {
-	return detections.some((d) => d.type !== "thinking" && d.similarity >= 0.98);
+	return detections.some((d) => !isThinkingOnly(d) && d.similarity >= 0.98);
+}
+
+/** A detection that only looked at the model's reasoning: a `thinking` loop, or a
+ * degenerate/block repetition found in the thinking alone. */
+export function isThinkingOnly(d: LoopDetection): boolean {
+	return d.type === "thinking" || d.inThinking === true;
+}
+
+/** True when the abort level may stop the run: at least one detection saw the
+ * visible output or the tool calls. Thinking-only repetition still warns and
+ * steers, but a hard stop at that point would only cancel tool calls that are
+ * not repeating. */
+export function canHardStop(detections: LoopDetection[]): boolean {
+	return detections.some((d) => !isThinkingOnly(d));
 }
 
 // ---------------------------------------------------------------------------
@@ -961,6 +983,15 @@ export function runSelfTest(): string[] {
 	out.push(`verbatim tool-loop        → ${isVerbatimRepeat(dl("tool", 1)) ? "yes" : "no"} (exp yes) ${isVerbatimRepeat(dl("tool", 1)) ? "✅" : "❌"}`);
 	out.push(`thinking-only 1.00        → ${isVerbatimRepeat(dl("thinking", 1)) ? "yes" : "no"} (exp no — output varies) ${!isVerbatimRepeat(dl("thinking", 1)) ? "✅" : "❌"}`);
 	out.push(`structural 0.90           → ${isVerbatimRepeat(dl("structural", 0.9)) ? "yes" : "no"} (exp no) ${!isVerbatimRepeat(dl("structural", 0.9)) ? "✅" : "❌"}`);
+	// Repetition found only in the thinking (block/degenerate with inThinking):
+	// weak like a thinking loop, never a verbatim repeat, never a hard stop alone.
+	const thinkBlock: LoopDetection[] = [{ ...dl("block", 0.99)[0], inThinking: true }];
+	out.push(`thinking-only block 0.99  → ${isVerbatimRepeat(thinkBlock) ? "yes" : "no"} (exp no — output varies) ${!isVerbatimRepeat(thinkBlock) ? "✅" : "❌"}`);
+	out.push(`thinking-only hard stop   → ${canHardStop(thinkBlock) ? "yes" : "no"} (exp no) ${!canHardStop(thinkBlock) ? "✅" : "❌"}`);
+	out.push(`thinking-only weight      → ${detectionTurnWeight(thinkBlock, tcfg)} (exp 1) ${detectionTurnWeight(thinkBlock, tcfg) === 1 ? "✅" : "❌"}`);
+	out.push(`text block hard stop      → ${canHardStop(dl("block", 0.99)) ? "yes" : "no"} (exp yes) ${canHardStop(dl("block", 0.99)) ? "✅" : "❌"}`);
+	const thinkDet = detectLoops(asState([{ content: "", thinking: ("Enough.\n\nWriting.\n\nGo.\n\nNow.\n\nWriting the call.\n\n").repeat(4), timestamp: Date.now(), turnIndex: 0 }]), tcfg);
+	out.push(`detectLoops marks thinking→ ${thinkDet.some((d) => d.inThinking) ? "inThinking" : "no"} (exp inThinking) ${thinkDet.length > 0 && thinkDet.every((d) => d.inThinking) ? "✅" : "❌"}`);
 
 	// --- v1.6: intra-message degenerate repetition (single-message meltdown) ---
 	// Regression: ONE 46 KB bash call whose argument list repeats "lorem" 5145

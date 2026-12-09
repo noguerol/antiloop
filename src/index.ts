@@ -119,6 +119,22 @@ export default function antiloopExtension(pi: ExtensionAPI) {
 		state.inForcedBreak = level >= 2;
 	}
 
+	/** The abort level needs a detection outside the thinking (canHardStop);
+	 * thinking-only repetition is held at force break. */
+	function holdThinkingOnly(level: 0 | 1 | 2 | 3, hardStopAllowed: boolean): 0 | 1 | 2 | 3 {
+		return level === 3 && !hardStopAllowed ? 2 : level;
+	}
+
+	/** New consecutive count after a detection turn. With abortThreshold set,
+	 * thinking-only turns stop one short of it (but still reach
+	 * forceBreakThreshold, so the steer is sent), so they alone do not bank the
+	 * abort level and cooling down after them takes a bounded number of clean turns. */
+	function addPoints(current: number, weight: number, hardStopAllowed: boolean): number {
+		if (hardStopAllowed || config.abortThreshold <= 0) return current + weight;
+		const cap = Math.max(config.abortThreshold - 1, config.forceBreakThreshold);
+		return Math.max(current, Math.min(current + weight, cap));
+	}
+
 	/** level from the current consecutive count (lazy import wrapper). */
 	async function levelForConsecutive(): Promise<0 | 1 | 2 | 3> {
 		const { nextLevel } = await import("./detect.ts");
@@ -346,37 +362,46 @@ export default function antiloopExtension(pi: ExtensionAPI) {
 			blockRepeatDescription,
 			nextLevel,
 			isVerbatimRepeat,
+			detectionTurnWeight,
 		} = await import("./detect.ts");
-		let det: LoopDetection | undefined;
+		// Both scans run, and only a hit in the visible text or the tool arguments
+		// is handled here. A thinking-only hit cannot hard-stop, so it is left to
+		// turn_end: claiming the turn here would skip that turn's tool, text and
+		// outcome loop checks, and a real tool loop with filler in its thinking
+		// would never be stopped.
+		const found: LoopDetection[] = [];
 		if (config.detectDegenerate) {
 			const degHit = scanMessageDegenerate(content, toolCalls, config, thinking);
 			if (degHit) {
-				det = {
+				found.push({
 					type: "degenerate",
 					similarity: 1,
 					messageIndices: [state.recentMessages.length - 1],
 					description: degenerateDescription(degHit),
 					timestamp: Date.now(),
-				};
+					inThinking: degHit.where === "thinking",
+				});
 			}
 		}
-		if (!det && config.detectBlockRepeats) {
+		if (config.detectBlockRepeats) {
 			const blkHit = scanMessageBlock(content, toolCalls, config, thinking);
 			if (blkHit) {
-				det = {
+				found.push({
 					type: "block",
 					similarity: 0.99,
 					messageIndices: [state.recentMessages.length - 1],
 					description: blockRepeatDescription(blkHit),
 					timestamp: Date.now(),
-				};
+					inThinking: blkHit.where === "thinking",
+				});
 			}
 		}
+		const det = found.find((d) => !d.inThinking);
 		if (!det) return;
 		const tracked = state.recentMessages[state.recentMessages.length - 1];
 		if (tracked) state.lastDetectedTurnIndex = tracked.turnIndex;
 		const prevLevel = state.currentLevel;
-		state.consecutiveDetections += Math.max(1, config.degenerateTurnWeight);
+		state.consecutiveDetections += detectionTurnWeight([det], config);
 		state.totalDetections++;
 		state.detections.push(det);
 		if (state.detections.length > config.maxHistoryEntries) {
@@ -475,7 +500,7 @@ export default function antiloopExtension(pi: ExtensionAPI) {
 
 	pi.on("turn_end", async (event, ctx) => {
 		if (!config.enabled) return;
-		const { detectLoops, detectTaskStreams, detectionTurnWeight, isVerbatimRepeat, nextLevel, resultFingerprint } = await import("./detect.ts");
+		const { detectLoops, detectTaskStreams, detectionTurnWeight, isVerbatimRepeat, nextLevel, resultFingerprint, canHardStop } = await import("./detect.ts");
 
 		const last = state.recentMessages[state.recentMessages.length - 1];
 		if (!last || last.turnIndex === state.lastDetectedTurnIndex) {
@@ -521,13 +546,19 @@ export default function antiloopExtension(pi: ExtensionAPI) {
 		// ---- detection: escalate ------------------------------------------
 		// Degenerate turns count degenerateTurnWeight (default 2) points so a
 		// single intra-message meltdown already reaches the warning level.
-		state.consecutiveDetections += detectionTurnWeight(detections, config);
+		state.consecutiveDetections = addPoints(
+			state.consecutiveDetections,
+			detectionTurnWeight(detections, config),
+			canHardStop(detections),
+		);
 		state.totalDetections++;
 		state.detections.push(...detections);
 		if (state.detections.length > config.maxHistoryEntries) {
 			state.detections = state.detections.slice(-config.maxHistoryEntries);
 		}
-		applyLevel(nextLevel(state.consecutiveDetections, config));
+		// Thinking-only repetition never hard-stops: at the abort level it is held
+		// at force break (steer once; not counted as ignoring the break).
+		applyLevel(holdThinkingOnly(nextLevel(state.consecutiveDetections, config), canHardStop(detections)));
 		const level = state.currentLevel;
 
 		// The steer is only picked up when the run keeps going after this turn.
