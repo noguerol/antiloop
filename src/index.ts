@@ -1,6 +1,7 @@
 /**
  * antiloop — detect reasoning loops and intervene.
- * Hooks: message_end, tool_call, input, turn_end, session_start, session_shutdown.
+ * Hooks: message_end, tool_call, input, turn_end, session_start, session_shutdown,
+ *        session_compact, session_compact_failed.
  * Commands: /antiloop [enable|disable|status|config|log|reset|test]
  *
  * Intervention model (v1.5):
@@ -31,12 +32,18 @@
  * there is no peer message and the degenerate scan only watches single words.
  * Same message_end timing and strong turn weight; the bash gate refuses a
  * command that is itself a replayed block.
+ *
+ * v1.11 adds the compaction-livelock guard (issue #3): a session whose every
+ * turn is a 1-token "length" stop at the clamp wall after failed compactions
+ * repeats NOTHING in text, so it is counted from events/usage numbers instead
+ * (src/compact.ts): warn once at 2 consecutive, stop the run at 3.
  */
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { isToolCallEventType } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth } from "@earendil-works/pi-tui";
 import { loadConfig, saveConfig } from "./config.ts";
+import { newCompactState, noteCompactFailed, noteCompactSuccess, noteAssistantMessage, livelockDescription, rearmCompactStop } from "./compact.ts";
 import type { AntiloopState, LoopDetection, Runtime, TrackedToolCall } from "./types.ts";
 
 const ICONS = ["", "⚠️", "🛑", "🚨"] as const;
@@ -56,6 +63,7 @@ function newState(): AntiloopState {
 		steerDelivered: false,
 		ignoredSteerCount: 0,
 		turnSeq: 0,
+		compact: newCompactState(),
 	};
 }
 
@@ -345,6 +353,47 @@ export default function antiloopExtension(pi: ExtensionAPI) {
 			state.recentMessages = state.recentMessages.slice(-(config.detectionWindow + 5));
 		}
 
+		// v1.11 — compaction livelock (issue #3): a numeric/event signal invisible
+		// to every text detector, checked BEFORE the degenerate/block early-return
+		// below so it still runs when those scanners are off. A 1-token "length"
+		// stop at the clamp wall extends the streak; warn once at livelockWarnAt,
+		// stop the run at livelockStopAt (retrying cannot recover the session).
+		if (config.detectCompactionLivelock) {
+			const cw = ctx.model?.contextWindow ?? ctx.getContextUsage()?.contextWindow;
+			const action = noteAssistantMessage(state.compact, config, msg, cw);
+			if (action !== "none") {
+				const detail = livelockDescription(state.compact, config, cw);
+				state.detections.push({
+					type: "compaction",
+					similarity: 1,
+					messageIndices: [],
+					description: detail,
+					timestamp: Date.now(),
+				});
+				if (state.detections.length > config.maxHistoryEntries) {
+					state.detections = state.detections.slice(-config.maxHistoryEntries);
+				}
+				state.totalDetections++;
+				if (action === "warn") {
+					if (config.notifyOnDetection) {
+						ctx.ui.notify(
+							`antiloop: warning — ${detail}. The context is full and compaction is failing: free context now (/compact with a smaller slice) or start a fresh session.`,
+							"warning",
+						);
+					}
+				} else {
+					// The run cannot recover by retrying: cut it before the next
+					// multi-minute prefill of the same full context.
+					applyLevel(3);
+					hardStop(
+						ctx,
+						`antiloop: abort — ${detail} — run stopped. Retrying re-enters the same state: /compact with a smaller slice or start a fresh session.`,
+					);
+				}
+				updateStatus(ctx);
+			}
+		}
+
 		// v1.6/v1.7 — intra-message repetition is handled HERE, at message_end,
 		// because turn_end only fires after tool execution (too late to stop the
 		// 46 KB "lorem ×5000" bash from running) and an aborted generation may
@@ -461,6 +510,9 @@ export default function antiloopExtension(pi: ExtensionAPI) {
 		applyLevel(await levelForConsecutive());
 		state.steerDelivered = false;
 		state.ignoredSteerCount = 0;
+		// A fresh prompt re-arms the livelock hard stop: --continue into the same
+		// clamp wall must be cut again, not burn another 49 minutes of prefill.
+		rearmCompactStop(state.compact);
 		return { action: "continue" };
 	});
 
@@ -606,6 +658,20 @@ export default function antiloopExtension(pi: ExtensionAPI) {
 		state = newState();
 		installFooter(ctx);
 		updateStatus(ctx);
+	});
+
+	// v1.11 — compaction livelock evidence (issue #3). A failed compaction is
+	// reported by pi as an event and appends nothing to the session file; count
+	// the non-abort ones per session. A SUCCESSFUL compaction freed the context:
+	// the whole livelock episode resets, so healthy long sessions never escalate.
+	pi.on("session_compact_failed", async (event) => {
+		if (!config.enabled || !config.detectCompactionLivelock) return;
+		noteCompactFailed(state.compact, event);
+	});
+
+	pi.on("session_compact", async () => {
+		if (!config.enabled) return;
+		noteCompactSuccess(state.compact);
 	});
 
 	pi.on("session_shutdown", async (_e, ctx) => {

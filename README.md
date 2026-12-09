@@ -6,7 +6,7 @@
 
 # Antiloop — Loop Detection and Break for pi
 
-**Antiloop watches every assistant message, tool call and thinking block, and forces the model out of reasoning loops before they eat your context and your patience.** Seven simultaneous detection strategies (text similarity, tool-call sequences, thinking content, structural openings, degenerate repetition, block/narration repetition, no-progress outcome runs) find loops that humans miss — and progressive intervention (warning → force break → abort) tells the model to take a different approach, without you having to babysit it.
+**Antiloop watches every assistant message, tool call and thinking block, and forces the model out of reasoning loops before they eat your context and your patience.** Seven simultaneous detection strategies (text similarity, tool-call sequences, thinking content, structural openings, degenerate repetition, block/narration repetition, no-progress outcome runs) find loops that humans miss — plus an event-based **compaction-livelock guard** for the one state no text comparison can see — and progressive intervention (warning → force break → abort) tells the model to take a different approach, without you having to babysit it.
 
 ---
 
@@ -14,6 +14,7 @@
 
 - **Seven detection strategies** — text repetition (trigram Jaccard + Levenshtein), tool-call sequences (name + near-identical arguments + same outcome — result-aware, so retries that make progress don't false-positive), thinking blocks, structural opening-phrase patterns, **degenerate repetition** (a single message/call stuck repeating one word hundreds of times — the `lorem ×5145` meltdown — caught at `message_end` with no repeated peer needed, and degenerate bash commands blocked before they execute), **block repetition** (ONE message replaying whole sentences/phrases — the narration loop: `Let me start by checking the environment…` ×5 — plus, since v1.9.0, short/terse sentence replays like `Enough. Writing. Go. Now.` and the model's thinking — same `message_end` timing and strong turn weight; a replay found only in the thinking is checked at `turn_end` as a weak thinking detection and never hard-stops), and **no-progress outcome runs** (the NFS `test A…QQQ` class: dozens of near-identical re-runs of the same experiment, every one ending in the *same failing outcome* — args mutate so tool-loop can't see it; the repeated failure signature can)
 - **Stays alive in long sessions** — tracked messages carry a monotonic sequence number, so trimming the sliding window can never make the dedupe guard skip later messages (a bug that silently blinded antiloop after ~15 tracked messages)
+- **Compaction-livelock guard (v1.11.0)** — the session state where compaction keeps failing and the request clamp sends `max_tokens: 1`, so every turn is a one-token `length` stop and *nothing in the transcript repeats*: invisible to every text detector, counted from events and usage numbers instead (`session_compact_failed` + consecutive clamp-wall stops). Warns once at 2 consecutive, stops the run at 3 — a healthy long session is never penalized (any healthy turn or successful compaction resets the count)
 - **Task-stream recognition (batch work)** — when another extension (e.g. `punched` appending lines to pi.md, or `plan` adding tasks) makes the model call the *same* tool many times with *different* content, antiloop recognizes it as N distinct tasks of one type and stays silent — no warning, no force break. A genuine loop (the *same* call repeated verbatim) is still caught
 - **Snapshot/read-only tool exemption** — a coordinator closing N agents that already finished calls `trimegisto_harvest` once per agent and gets the *same* settled board every time; identical reads of a status snapshot are an idempotent serial close, not a loop, so `snapshotTools` (configurable) is exempt from tool-loop and no-progress detection — real `bash` loops next to it are still caught
 - **Progressive intervention** — `warning` reminds the model to vary its approach; `force break` steers a real break message into the running agent before its next LLM call; `abort` stops the run entirely
@@ -513,6 +514,53 @@ real session this fires at `test MM` (warn) → `NN` (steer) → `PP` (abort) �
 Tunables: `detectOutcomeLoops`, `outcomeMinRepeats` (lower = earlier cutoff),
 `outcomeArgSimilarity`, `outcomeSigThreshold`.
 
+### Compaction livelock: the 1-token wall no text detector can see
+
+Reported in [issue #3](https://github.com/noguerol/antiloop/issues/3): a Pi
+session on a local model (`contextWindow 262144`) entered a state where
+automatic compaction failed, the context never shrank, and the request clamp
+(`clampMaxTokensToContext`, `@earendil-works/pi-ai`) sent the next request
+with `max_tokens: 1`. The session then ran 19 turns of `stopReason: "length"`
+with `usage.output: 1`, each a single one-word thinking block, input *growing*
+~85 tokens per cycle — 4.4M prompt tokens prefilled in 49.5 minutes for 17
+tokens of text. `/compact` threw the same refusal and `--continue` re-entered
+the same state.
+
+**Why every text comparison is blind to it:** the word differs each cycle,
+there are no tool calls, and one block never crosses a similarity threshold.
+The state is visible only in numbers and events the extension already
+receives, so the guard (`src/compact.ts`) counts those instead:
+
+- `message_end` with `stopReason: "length"`, `usage.output <= livelockMaxOutput`
+  (1) at `usage.input >= contextWindow - livelockClampMargin` (4096) — the
+  clamp wall;
+- `session_compact_failed` with a non-abort cause (auto-compaction, manual
+  `/compact` and the compact-and-retry path all report the same failure);
+  aborted/cancelled compactions are user intent and never count.
+
+Escalation is independent of the text-loop ladder (steering cannot fix a full
+context, so no force-break message is injected):
+
+| Consecutive clamp-wall stops | Action |
+| --- | --- |
+| `livelockWarnAt` (2) | Warn **once** per episode: the reason, the failed-compaction evidence, and the command that frees context (`/compact` with a smaller slice, or a fresh session) |
+| `livelockStopAt` (3) | Stop the run (`ctx.abort`) before the next multi-minute prefill of the same full context, with the same guidance |
+
+Counting is per session and resets on a **successful compaction**
+(`session_compact`) and on **any healthy assistant turn** — a length stop
+with real output, or away from the wall, is a recoverable truncation, not
+this state — so a healthy long session is never penalized. Real user input
+re-arms the hard stop: `--continue` into the same wall is cut again
+immediately instead of burning another 49 minutes of prefill.
+
+Tunables: `detectCompactionLivelock`, `livelockMaxOutput`, `livelockClampMargin`,
+`livelockWarnAt`, `livelockStopAt`.
+
+Upstream context: pi [#12483](https://github.com/earendil-works/pi/issues/12483)
+(the retry loop) and [#12242](https://github.com/earendil-works/pi/issues/12242)
+(the growing summary); the fork
+[oh-my-pi](https://github.com/can1357/oh-my-pi) ships a similar guard.
+
 ### Sliding window
 
 Only the last `detectionWindow` messages participate in comparisons, so detection cost stays bounded: O(N × W) where N is the window size and W is the message size. The window is trimmed to `detectionWindow + 5` to keep a small buffer past the analysis range, avoiding edge artifacts.
@@ -553,6 +601,11 @@ Persisted as JSON at `~/.pi/agent/antiloop.json`:
   "detectToolLoops": true,
   "detectThinkingLoops": true,
   "detectTextLoops": true,
+  "detectCompactionLivelock": true,
+  "livelockMaxOutput": 1,
+  "livelockClampMargin": 4096,
+  "livelockWarnAt": 2,
+  "livelockStopAt": 3,
   "notifyOnDetection": true,
   "maxHistoryEntries": 100,
   "detectionWindow": 10,
@@ -595,6 +648,11 @@ Persisted as JSON at `~/.pi/agent/antiloop.json`:
 | `detectTextLoops` | `true` | Detect full-text repetition |
 | `detectToolLoops` | `true` | Detect tool-call sequence + argument repetition |
 | `detectThinkingLoops` | `true` | Detect repeated thinking/reasoning content |
+| `detectCompactionLivelock` | `true` | Detect the compaction livelock (issue #3): consecutive 1-token `length` stops at the clamp wall after failed compactions — nothing repeats in text, so it is counted from events/usage numbers. See [compaction livelock](#compaction-livelock-the-1-token-wall-no-text-detector-can-see) |
+| `livelockMaxOutput` | `1` | Output tokens at or below which a `length` stop counts as a 1-token stop |
+| `livelockClampMargin` | `4096` | The clamp wall: `usage.input >= contextWindow - margin` counts as a full context |
+| `livelockWarnAt` | `2` | Consecutive clamp-wall stops before the one-time warning |
+| `livelockStopAt` | `3` | Consecutive clamp-wall stops before the run is stopped (resets on successful compaction / any healthy turn) |
 | `notifyOnDetection` | `true` | Show a notification on every detection |
 | `maxHistoryEntries` | `100` | Max detection history entries |
 | `detectionWindow` | `10` | Number of recent messages to analyze |
@@ -628,6 +686,7 @@ antiloop/
 └── src/
     ├── index.ts        # hooks + intervention pipeline
     ├── detect.ts       # similarity engine, detection strategies, self-test
+    ├── compact.ts      # compaction-livelock state machine (issue #3, pure/testable)
     ├── commands.ts     # /antiloop command handlers + config menu
     ├── config.ts       # config load/save
     ├── types.ts        # shared types
@@ -640,7 +699,7 @@ Modular extension with zero external dependencies (only pi's bundled `@earendil-
 - **Sliding window** — only the last `detectionWindow` messages participate, capping memory at O(W × message_size)
 - **Early bail** — short messages and empty tool calls skip similarity computation entirely; the degenerate and block scans are single linear passes
 - **TUI integration** — uses `ctx.ui.select` for the config menu and the log viewer; `ctx.ui.notify` for state notifications; `ctx.ui.setStatus` (our own key only) + an optional custom `ctx.ui.setFooter` component for the persistent footer indicator, live level info, and the `esc+a` keyboard toggle (`ctx.ui.onTerminalInput`, never consumes input). Footer changes are ownership-tracked: a footer is disposed only when antiloop installed it, so `setFooter(undefined)` can never wipe another extension's statusline
-- **Hooks** — `message_end` (track messages + tool call ids with a monotonic sequence so the sliding-window trim can never collide turn indices, and pre-handle degenerate/block repetition — the message is complete but its tools haven't executed yet), `tool_call` (block degenerate or replayed `bash` commands before they run), `turn_end` (attach result fingerprints with failure signatures, detect — including no-progress outcome runs — and intervene: steer the force break / abort the run), `input` (decay on real user messages only), `session_start` (load config + install footer only if enabled + reset), `session_shutdown` (restore the built-in footer only if antiloop installed one)
+- **Hooks** — `message_end` (track messages + tool call ids with a monotonic sequence so the sliding-window trim can never collide turn indices, pre-handle degenerate/block repetition — the message is complete but its tools haven't executed yet — and count compaction-livelock clamp-wall stops), `tool_call` (block degenerate or replayed `bash` commands before they run), `turn_end` (attach result fingerprints with failure signatures, detect — including no-progress outcome runs — and intervene: steer the force break / abort the run), `input` (decay on real user messages only), `session_start` (load config + install footer only if enabled + reset), `session_shutdown` (restore the built-in footer only if antiloop installed one), `session_compact_failed` / `session_compact` (count non-abort compaction failures / reset the livelock episode on success)
 - **Intervention runs on the turn loop, not on user prompts** — escalation is decided at `turn_end` (and at `message_end` for the self-contained intra-message signals), the break is steered into the running agent before its next LLM call, and the guaranteed hard stop aborts the run (`ctx.abort`, fire-and-forget — never awaited, so the hook can't deadlock). No custom-role messages are injected into the conversation at any level (steering a real user message + aborting are the only levers; custom-role injections were removed because a model can stall on an unexpected injected message)
 
 ## Status line, footers and other extensions
@@ -684,8 +743,10 @@ Uses Node's built-in test runner with TypeScript type-stripping (Node 22.15+/
 extension, config, command handlers and detectors are loaded. Covered: default
 visibility, hidden lifecycle/commands, footer ownership (issue #1),
 warning/force-break/abort/bash blocking while hidden, live level in the status
-line, config-menu persistence. `/antiloop test` still runs the engine
-self-test in-process.
+line, config-menu persistence, thinking-only repetition never hard-stopping
+(PR #4), and the compaction-livelock guard (issue #3: warn/stop escalation,
+healthy-session immunity, compaction reset, re-arm on user input).
+`/antiloop test` still runs the engine self-test in-process.
 
 ## License
 

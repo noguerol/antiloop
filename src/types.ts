@@ -1,5 +1,6 @@
 // antiloop — shared types. Zero runtime cost.
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { CompactLivelockState } from "./compact.ts";
 
 export interface AntiloopConfig {
 	enabled: boolean;
@@ -124,6 +125,24 @@ export interface AntiloopConfig {
 	detectToolLoops: boolean;
 	detectThinkingLoops: boolean;
 	detectTextLoops: boolean;
+	/**
+	 * Compaction livelock (v1.11.0, issue #3): the session state where every
+	 * turn returns one token and NOTHING in the transcript repeats — failed
+	 * compaction + the request clamp (max_tokens: 1) at a full context window.
+	 * Invisible to every text/tool/thinking detector; counted from events and
+	 * usage numbers instead. Warn once at livelockWarnAt consecutive clamp-wall
+	 * stops, stop the run at livelockStopAt. Resets on a successful compaction
+	 * and on any healthy assistant turn.
+	 */
+	detectCompactionLivelock: boolean;
+	/** Output tokens at or below which a "length" stop counts as a 1-token stop. */
+	livelockMaxOutput: number;
+	/** The clamp wall: usage.input >= contextWindow - this margin counts as full. */
+	livelockClampMargin: number;
+	/** Consecutive clamp-wall stops before the one-time warning (default 2). */
+	livelockWarnAt: number;
+	/** Consecutive clamp-wall stops before the run is stopped (default 3). */
+	livelockStopAt: number;
 	notifyOnDetection: boolean;
 	maxHistoryEntries: number;
 	detectionWindow: number;
@@ -149,7 +168,7 @@ export interface AntiloopConfig {
 	toggleShortcut: string;
 }
 
-export type LoopKind = "text" | "tool" | "thinking" | "structural" | "degenerate" | "block" | "outcome";
+export type LoopKind = "text" | "tool" | "thinking" | "structural" | "degenerate" | "block" | "outcome" | "compaction";
 
 export interface LoopDetection {
 	type: LoopKind;
@@ -222,6 +241,9 @@ export interface AntiloopState {
 	/** Verbatim repeats counted AFTER the steer. When this reaches
 	 * config.ignoredSteerLimit the run is hard-stopped (aborted). */
 	ignoredSteerCount: number;
+	/** Compaction-livelock counters (issue #3) — independent of the text-loop
+	 * ladder; reset on a successful compaction, /reset and session start. */
+	compact: CompactLivelockState;
 }
 
 export interface Runtime {

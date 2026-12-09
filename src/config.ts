@@ -40,6 +40,14 @@ export const DEFAULT_CONFIG: AntiloopConfig = {
 	detectToolLoops: true,
 	detectThinkingLoops: true,
 	detectTextLoops: true,
+	// Compaction livelock (issue #3): 2 consecutive 1-token length stops at the
+	// clamp wall warn once; the 3rd stops the run. Resets on successful
+	// compaction / any healthy turn, so healthy long sessions never see it.
+	detectCompactionLivelock: true,
+	livelockMaxOutput: 1,
+	livelockClampMargin: 4096,
+	livelockWarnAt: 2,
+	livelockStopAt: 3,
 	notifyOnDetection: true,
 	maxHistoryEntries: 100,
 	detectionWindow: 10,

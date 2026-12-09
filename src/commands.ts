@@ -2,6 +2,7 @@
 
 import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { saveConfig } from "./config.ts";
+import { newCompactState } from "./compact.ts";
 import type { AntiloopState, Runtime } from "./types.ts";
 import { formatDuration, selectFrom } from "./ui.ts";
 
@@ -84,13 +85,17 @@ async function showStatus(ctx: ExtensionCommandContext, rt: Runtime): Promise<vo
 		`  outcome: same failing result ≥ ${rt.config.outcomeMinRepeats} attempts (args ≥ ${(rt.config.outcomeArgSimilarity * 100).toFixed(0)}% sim, sig ≥ ${(rt.config.outcomeSigThreshold * 100).toFixed(0)}%)`,
 		`  task streams: ${yn(rt.config.detectTaskStreams)} (min ${rt.config.taskStreamMinCalls} calls, twins ≥ ${(rt.config.taskStreamTwinThreshold * 100).toFixed(0)}%)`,
 		`  snapshot tools: ${rt.config.snapshotTools?.length ? rt.config.snapshotTools.join(", ") : "off"} (repeated reads are not a loop)`,
+		`  compaction livelock: ${yn(rt.config.detectCompactionLivelock)} (warn at ${rt.config.livelockWarnAt}, stop at ${rt.config.livelockStopAt} consecutive ≤${rt.config.livelockMaxOutput}-token length stops at the wall)`,
 		"",
-		`detectors: text ${yn(rt.config.detectTextLoops)} · tool ${yn(rt.config.detectToolLoops)} · think ${yn(rt.config.detectThinkingLoops)} · degenerate ${yn(rt.config.detectDegenerate)} · block ${yn(rt.config.detectBlockRepeats)} · outcome ${yn(rt.config.detectOutcomeLoops)}`,
+		`detectors: text ${yn(rt.config.detectTextLoops)} · tool ${yn(rt.config.detectToolLoops)} · think ${yn(rt.config.detectThinkingLoops)} · degenerate ${yn(rt.config.detectDegenerate)} · block ${yn(rt.config.detectBlockRepeats)} · outcome ${yn(rt.config.detectOutcomeLoops)} · livelock ${yn(rt.config.detectCompactionLivelock)}`,
 		`footer: hidden ${yn(rt.config.hideStatus)} · interactive ${yn(rt.config.interactiveFooter)} · toggle: ${rt.config.toggleShortcut}`,
 		`footer ownership: ${rt.config.hideStatus ? "no indicator" : rt.config.interactiveFooter ? "custom footer (antiloop)" : "status line in the built-in footer only — other footers are never cleared"}`,
 	];
 	if (rt.state.activeTaskStreams.length) {
 		lines.push("", `active batch: ${rt.state.activeTaskStreams.map((x) => `${x.tool}×${x.count}`).join(", ")}`);
+	}
+	if (rt.state.compact.clampStreak > 0 || rt.state.compact.compactFailures > 0) {
+		lines.push("", `compaction: ${rt.state.compact.clampStreak} consecutive clamp-wall stops · ${rt.state.compact.compactFailures} failed compactions since last success`);
 	}
 	if (recent.length) {
 		lines.push("", "recent:");
@@ -125,6 +130,9 @@ async function showConfigMenu(ctx: ExtensionCommandContext, rt: Runtime): Promis
 		{ value: "degBlock" as const, label: `⛔ block repetitive bash: ${yn(c.blockDegenerateBash)}`, description: "stop a degenerate or replayed command before it executes (default on)" },
 		// ── 📉 Outcome (no-progress) ────────────────────────────────
 		{ value: "outcomeMin" as const, label: `📉 no-progress after: ${c.outcomeMinRepeats}`, description: "same failing outcome repeated this many times (mutated args ≥ 85% similar) before flagging — the NFS test-A…QQQ class" },
+		// ── 🧱 Compaction livelock ──────────────────────────────
+		{ value: "livelock" as const, label: `🧱 compaction livelock: ${yn(c.detectCompactionLivelock)}`, description: "the 1-token length-stop wall after failed compactions — nothing repeats in text, so it is counted from events/usage numbers" },
+		{ value: "livelockStop" as const, label: `🧱 livelock stop after: ${c.livelockStopAt}`, description: "consecutive 1-token length stops at the context wall before the run is stopped (warns once at 2)" },
 		// ── 📋 Task streams ─────────────────────────────────────────
 		{ value: "streams" as const, label: `📋 task streams: ${yn(c.detectTaskStreams)}`, description: "batch work (punched_log / plan_manager / …) is not a loop" },
 		{ value: "streamMin" as const, label: `📋 stream min calls: ${c.taskStreamMinCalls}`, description: "calls of the same tool before a batch is recognized" },
@@ -289,6 +297,19 @@ async function showConfigMenu(ctx: ExtensionCommandContext, rt: Runtime): Promis
 		case "streams":
 			c.detectTaskStreams = !c.detectTaskStreams; saveConfig(c);
 			ctx.ui.notify(`task streams: ${yn(c.detectTaskStreams)}`, "info"); break;
+		case "livelock":
+			c.detectCompactionLivelock = !c.detectCompactionLivelock; saveConfig(c);
+			ctx.ui.notify(`compaction livelock: ${yn(c.detectCompactionLivelock)}`, "info"); break;
+		case "livelockStop": {
+			const v = await selectFrom(ctx, "🧱 livelock stop after (consecutive 1-token length stops at the wall)", [
+				{ value: 2, label: "⚡ 2 (sensitive — warn and stop together)" },
+				{ value: 3, label: "🎯 3 (default — warn at 2, stop at 3)" },
+				{ value: 4, label: "4" },
+				{ value: 5, label: "🐢 5 (relaxed)" },
+			]);
+			if (v !== undefined) { c.livelockStopAt = v; saveConfig(c); ctx.ui.notify(`livelock stop after: ${v}`, "info"); }
+			break;
+		}
 		case "streamMin": {
 			const v = await selectFrom(ctx, "📋 stream min calls", [
 				{ value: 2, label: "⚡ 2 (sensitive)" },
@@ -377,6 +398,7 @@ export function resetState(state: AntiloopState): void {
 	state.steerDelivered = false;
 	state.ignoredSteerCount = 0;
 	state.turnSeq = 0;
+	Object.assign(state.compact, newCompactState());
 }
 
 async function runSelfTest(ctx: ExtensionCommandContext): Promise<void> {

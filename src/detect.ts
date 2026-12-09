@@ -1,6 +1,7 @@
 // antiloop — similarity + detection engine. Lazy-loaded on first message_end.
 
 import type { AntiloopConfig, AntiloopState, LoopDetection, TrackedMessage, TrackedToolCall } from "./types.ts";
+import { newCompactState, noteCompactFailed, noteCompactSuccess, noteAssistantMessage, isClampWallStop } from "./compact.ts";
 
 const MIN_CONTENT_LENGTH = 50;
 
@@ -924,12 +925,13 @@ export function runSelfTest(): string[] {
 		degenerateMaxFreq: 60, degenerateMaxShare: 0.4, degenerateTurnWeight: 2, blockDegenerateBash: true,
 		detectBlockRepeats: true, blockMinTokens: 120, blockNgram: 5, blockMinRepeats: 3, blockRepeatShare: 0.85,
 		detectOutcomeLoops: true, outcomeMinRepeats: 8, outcomeArgSimilarity: 0.85, outcomeSigThreshold: 0.7,
+		detectCompactionLivelock: true, livelockMaxOutput: 1, livelockClampMargin: 4096, livelockWarnAt: 2, livelockStopAt: 3,
 	};
 	const asState = (recentMessages: TrackedMessage[]): AntiloopState =>
 		({ recentMessages, detections: [], activeTaskStreams: [], currentLevel: 0,
 			consecutiveDetections: 0, inForcedBreak: false, totalDetections: 0,
 			lastUserMessageTime: 0, lastDetectedTurnIndex: -1, turnSeq: 0,
-			steerDelivered: false, ignoredSteerCount: 0 });
+			steerDelivered: false, ignoredSteerCount: 0, compact: newCompactState() });
 	const NARR = "Now I will append the next decision entry to the project memory document so we keep the context.";
 
 	// 1) punched_log batch: 3 DIFFERENT appends (args 98.9% similar, NOT twins)
@@ -1235,6 +1237,27 @@ export function runSelfTest(): string[] {
 	const fpCsv = findRepetitiveBlock("a;b;a;b;a;b;a;b", tcfg, { sentences: true });
 	const fpProse = findRepetitiveBlock("Build is green. Tests are green. Build is green. Build is green.", tcfg, { sentences: true });
 	out.push(`sentence FP dotted/;/diff → ${fpIp || fpVer || fpDiff || fpCsv || fpProse ? "flag" : "ok"} (exp ok — IP/version/CSV/diff/prose not loops) ${!fpIp && !fpVer && !fpDiff && !fpCsv && !fpProse ? "✅" : "❌"}`);
+
+	// --- v1.11: compaction livelock (issue #3) — numeric/event state machine ---
+	const cw = 262144;
+	const clampStop = { stopReason: "length", usage: { input: cw - 100, output: 1 } };
+	const cs = newCompactState();
+	noteCompactFailed(cs, { aborted: false, errorMessage: "Summarization failed: generation hit the token cap" });
+	noteCompactFailed(cs, { aborted: true }); // user-cancelled: never counts
+	const lw1 = noteAssistantMessage(cs, tcfg, clampStop, cw);
+	const lw2 = noteAssistantMessage(cs, tcfg, clampStop, cw);
+	const lw3 = noteAssistantMessage(cs, tcfg, clampStop, cw);
+	out.push(`livelock streak 1/2/3     → ${lw1}/${lw2}/${lw3} (exp none/warn/stop) ${lw1 === "none" && lw2 === "warn" && lw3 === "stop" ? "✅" : "❌"}`);
+	out.push(`livelock failures counted → ${cs.compactFailures} (exp 1 — aborted excluded) ${cs.compactFailures === 1 ? "✅" : "❌"}`);
+	noteCompactSuccess(cs);
+	const lw4 = noteAssistantMessage(cs, tcfg, clampStop, cw);
+	out.push(`livelock reset on compact → ${lw4} (exp none — streak cleared) ${lw4 === "none" && cs.clampStreak === 1 && cs.compactFailures === 0 ? "✅" : "❌"}`);
+	const healthy = { stopReason: "stop", usage: { input: cw - 100, output: 300 } };
+	noteAssistantMessage(cs, tcfg, healthy, cw);
+	out.push(`livelock healthy breaks   → streak ${cs.clampStreak} (exp 0) ${cs.clampStreak === 0 ? "✅" : "❌"}`);
+	const trunc = { stopReason: "length", usage: { input: cw - 100, output: 50 } };
+	const away = { stopReason: "length", usage: { input: 1000, output: 1 } };
+	out.push(`livelock not-clamp ignored→ ${isClampWallStop(tcfg, trunc, cw) || isClampWallStop(tcfg, away, cw) ? "flag" : "ok"} (exp ok — real truncation / away from wall) ${!isClampWallStop(tcfg, trunc, cw) && !isClampWallStop(tcfg, away, cw) ? "✅" : "❌"}`);
 
 	return out;
 }
